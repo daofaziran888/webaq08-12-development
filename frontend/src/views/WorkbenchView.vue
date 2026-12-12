@@ -52,6 +52,20 @@
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
 
+    <!-- 补送复核专用入口：点击才动态加载复核资源，普通分发列表冷开不下载 -->
+    <section v-if="showReviewEntry" class="review-entry" data-testid="redelivery-entry">
+      <button class="btn primary" data-testid="open-redelivery" type="button" @click="openRedeliveryPanel">
+        打开补送复核
+      </button>
+      <p class="page-desc">签收争议、签收更正、补送移交与实办接办在复核面板内办理，资源首次打开时才加载。</p>
+      <component
+        :is="redeliveryPanel"
+        v-if="reviewLoaded"
+        :module-key="(meta.key as 'distribution' | 'archive')"
+        @refresh="reload"
+      />
+    </section>
+
     <div class="table-scroll"><table class="data-table">
       <thead>
         <tr>
@@ -101,6 +115,26 @@
       </form>
     </div>
 
+    <div v-if="reviewForm" class="modal-backdrop" data-testid="review-form">
+      <form class="modal" @submit.prevent="submitReviewAction">
+        <h3>{{ reviewForm.title }}</h3>
+        <p v-if="reviewForm.hint" class="page-desc">{{ reviewForm.hint }}</p>
+        <label v-for="field in reviewForm.fields" :key="field.key" class="create-field">
+          <span>{{ field.label }}</span>
+          <input
+            v-model="field.value"
+            :data-testid="`review-form-${field.key}`"
+            :type="field.type ?? 'text'"
+            :required="field.required"
+          />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="reviewForm = null">取消</button>
+          <button class="btn primary" data-testid="review-form-submit" type="submit">确认办理</button>
+        </div>
+      </form>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
       <span v-if="crossMessage" class="cross-info">{{ crossMessage }}</span>
@@ -110,7 +144,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 
 import {
   createEntry,
@@ -120,6 +154,7 @@ import {
   runAction as applyAction,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
+import { registerNormalReceipt } from '@/domain/distribution'
 import {
   canPublishAfterApproval,
   checkProofingBeforeApproval,
@@ -143,6 +178,66 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+
+// 补送复核专用资源：只在点击「打开补送复核」时才动态 import，生产构建切成独立 chunk。
+const reviewLoaded = ref(false)
+const redeliveryPanel = defineAsyncComponent(() => import('./RedeliveryPanel.vue'))
+const showReviewEntry = computed(() => meta.key === 'distribution' || meta.key === 'archive')
+
+async function openRedeliveryPanel() {
+  reviewLoaded.value = true
+}
+
+interface ReviewFormField { key: string; label: string; value: string; type?: string; required?: boolean }
+interface ReviewFormState {
+  title: string
+  hint?: string
+  fields: ReviewFormField[]
+  run: (values: Record<string, string>) => Promise<{ ok: boolean; message: string }> | { ok: boolean; message: string }
+}
+const reviewForm = ref<ReviewFormState | null>(null)
+
+function openDisputeForm(row: EntryRow) {
+  reviewForm.value = {
+    title: `登记签收争议（分发 #${row.id} · ${String(row['接收单位'] ?? '')}）`,
+    hint: '只有该分发行登记的接收单位本单位才能登记争议；名称接近但不相等的单位（如档案室）不能替代签收。',
+    fields: [
+      { key: 'actingUnit', label: '签收归属单位', value: String(row['接收单位'] ?? ''), required: true },
+      { key: 'operator', label: '经手分发员', value: String(row['经手编辑'] ?? ''), required: true },
+      { key: 'reason', label: '争议说明', value: '接收单位报告实际未收到', required: true },
+    ],
+    run: (values) => {
+      // 动态加载复核专用模块：仅在真正办理争议时才下载该资源。
+      return registerDisputeLazy(Number(row.id), values.operator, values.reason, values.actingUnit)
+    },
+  }
+}
+
+function openReviewForm(row: EntryRow) {
+  reviewForm.value = {
+    title: `打开补送复核（分发 #${row.id} · ${String(row['接收单位'] ?? '')}）`,
+    hint: '需先登记签收争议；打开后生成「待复核」补送任务，差异留在归档复核等待档案员核准。',
+    fields: [
+      { key: 'operator', label: '经手分发员', value: String(row['经手编辑'] ?? ''), required: true },
+    ],
+    run: (values) => openReviewLazy(Number(row.id), values.operator),
+  }
+}
+
+// 同步包装的懒加载入口：保证普通台账操作不静态引用复核模块（chunk 独立、按需下载）。
+async function registerDisputeLazy(id: number, operator: string, reason: string, actingUnit: string) {
+  const mod = await import('@/domain/redelivery')
+  return mod.registerSignDispute(id, operator, reason, actingUnit)
+}
+
+async function openReviewLazy(id: number, operator: string) {
+  const mod = await import('@/domain/redelivery')
+  const disputes = mod.listDisputes().filter((d) => d.rowId === id && d.status === '争议中')
+  if (!disputes.length) {
+    return { ok: false, message: `分发 #${id} 还没有签收争议，请先登记签收争议` }
+  }
+  return mod.openRedeliveryReview(disputes[0].id, operator)
+}
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -226,6 +321,14 @@ const crossState = computed<CrossItem[]>(() => {
         severity: 'info',
         action: '同步分发份数',
         actionArgs: { fn: 'syncArchiveCopiesFromDistribution' },
+      })
+      items.push({
+        key: `receipt-archive-${row.id}`,
+        label: `签收→归档`,
+        value: '按签收归属同步实收份数，含签收争议更正（按需加载补送复核资源）',
+        severity: 'warn',
+        action: '同步实收',
+        actionArgs: { fn: 'syncArchiveReceipts' },
       })
       break
     }
@@ -347,7 +450,7 @@ const crossState = computed<CrossItem[]>(() => {
   return items
 })
 
-function runCrossAction(item: CrossItem) {
+async function runCrossAction(item: CrossItem) {
   crossMessage.value = ''
   try {
     const fn = String(item.actionArgs?.fn ?? '')
@@ -357,6 +460,12 @@ function runCrossAction(item: CrossItem) {
     } else if (fn === 'syncArchiveCopiesFromDistribution') {
       const result = syncArchiveCopiesFromDistribution()
       crossMessage.value = `同步了${result.updated}条分发份数`
+    } else if (fn === 'syncArchiveReceipts') {
+      // 补送复核专用资源：只在点击「同步实收」时才下载，普通列表冷开不加载。
+      const mod = await import('@/domain/redelivery')
+      const result = mod.syncArchiveReceipts('档案员')
+      crossMessage.value = `按签收归属同步实收，写入${result.updated}条归档：` +
+        result.details.map((d) => `${d.bulletinCode}=${d.totalCopies}份`).join('，')
     }
     void reload()
   } catch (error) {
@@ -405,14 +514,61 @@ async function submitCreate() {
   }
 }
 
+function openReceiptForm(row: EntryRow) {
+  reviewForm.value = {
+    title: `签收登记（分发 #${row.id} · ${String(row['接收单位'] ?? '')}）`,
+    hint: '普通签收在主流程内办理，不加载补送复核资源；仅接收单位本单位可签收自己的分发行。',
+    fields: [
+      { key: 'actingUnit', label: '签收归属单位', value: String(row['接收单位'] ?? ''), required: true },
+      { key: 'operator', label: '经手分发员', value: String(row['经手编辑'] ?? ''), required: true },
+    ],
+    run: (values) => registerNormalReceipt(Number(row.id), values.actingUnit, values.operator),
+  }
+}
+
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  // 分发台账的签收/争议/复核入口：普通签收走主包，争议与补送按需加载专用资源。
+  if (meta.key === 'distribution') {
+    if (action === '签收登记') {
+      openReceiptForm(row)
+      return
+    }
+    if (action === '签收争议') {
+      openDisputeForm(row)
+      return
+    }
+    if (action === '补送复核') {
+      openReviewForm(row)
+      return
+    }
+  }
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  }
+}
+
+async function submitReviewAction() {
+  const form = reviewForm.value
+  if (!form) return
+  const values = Object.fromEntries(form.fields.map((f) => [f.key, f.value.trim()]))
+  const missing = form.fields.filter((f) => f.required && !values[f.key])
+  if (missing.length) {
+    errorMessage.value = `请填写：${missing.map((f) => f.label).join('、')}`
+    return
+  }
+  try {
+    const result = await form.run(values)
+    if (!result.ok) throw new Error(result.message)
+    crossMessage.value = result.message
+    reviewForm.value = null
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '办理失败'
   }
 }
 

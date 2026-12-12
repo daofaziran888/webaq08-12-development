@@ -70,3 +70,24 @@ npm run build
 - 状态流转由 `local-service.ts` 统一落盘，模块级字段校验和动作规则在
   `frontend/src/domain/<模块>.ts`，共享页面不写业务判断。
 - 想回到初始数据：清掉浏览器里 `gazette-edit-desk:entries` 这一项，或调用 `resetModule(模块)`。
+
+## 分发签收争议与补送复核
+
+分发记录在原有「登记分发」之外，新增三项能力：
+
+- **签收登记**：接收单位本单位对自己的分发行签收（`domain/distribution.ts` 的
+  `registerNormalReceipt`），始终在主包内可办。
+- **签收争议 / 补送复核**：分发员先登记签收争议，再打开补送复核；档案员从归档管理
+  按签收归属同步实收、当场更正份数；复核人核定移交后，原分发员从分发台账实办接办，
+  接收单位实收签收后再同步归档写入实收份数。
+- **签收归属权限**：争议、更正都挂在具体分发行上并带各自的「接收单位」，按行独立
+  核算后再汇总；名称接近但不相等的单位（如「城建处」与「城建处档案室」）不能互相
+  替代签收，争议复核只能变更本单位的分发行，不会改动另一接收单位的签收记录。
+
+复核专用逻辑集中在 `frontend/src/domain/redelivery.ts`，争议与补送任务持久化在
+`localStorage` 的 `gazette-edit-desk:receipt-disputes` 与
+`gazette-edit-desk:redelivery-tasks`；界面在
+`frontend/src/views/RedeliveryPanel.vue`。这两个文件通过动态 `import()` 按需加载，
+生产构建会切成独立 chunk（`redelivery-*.js`、`RedeliveryPanel-*.js`）：冷开普通
+分发列表只下载主包，不会请求补送复核专用资源，首次点击「打开补送复核」或「同步实收」
+时才发起对应请求。相关规则见 `frontend/src/domain/redelivery.test.ts`。

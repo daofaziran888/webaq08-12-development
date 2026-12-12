@@ -270,7 +270,13 @@ export function syncArchiveCopiesFromDistribution(): { updated: number } {
   let updated = 0
   const next = archives.map(arc => {
     const arcTag = String(arc['档案标识'] ?? '')
-    const match = dists.filter(d => arcTag.includes(String(d['公报编号'] ?? '')) || String(d['公报编号'] ?? '').includes(arcTag))
+    const explicitCode = String(arc['公报编号'] ?? '').trim()
+    // 精确按公报编号匹配，避免两个名称/编号接近的公报互相串改份数。
+    const match = dists.filter(d => {
+      const code = String(d['公报编号'] ?? '').trim()
+      if (!code) return false
+      return explicitCode ? code === explicitCode : arcTag.includes(code)
+    })
     if (match.length > 0 && arc['保存份数'] !== String(match.length)) {
       updated++
       return { ...arc, '保存份数': String(match.length) }
